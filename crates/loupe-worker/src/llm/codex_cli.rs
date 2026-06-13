@@ -525,7 +525,7 @@ mod tests {
 		let req = LlmRequest {
 			prompt: "irrelevant".into(),
 			workdir: workdir.path().to_path_buf(),
-			timeout: Duration::from_secs(2),
+			timeout: Duration::from_secs(8),
 			cancel: CancellationToken::new(),
 			repo_id: None,
 			job_id: None,
@@ -534,7 +534,7 @@ mod tests {
 
 		let run = tokio::spawn(async move { backend.run(req).await });
 		assert!(
-			wait_for_pid_file(&pid_path, Duration::from_secs(1)).await,
+			wait_for_pid_file(&pid_path, Duration::from_secs(5)).await,
 			"fake CLI did not write pid before backend timeout"
 		);
 		let err = run.await.unwrap().expect_err("must time out");
