@@ -53,6 +53,7 @@ pub fn probe_at_startup() -> Result<bool> {
 /// to `/workdir`.
 pub struct SandboxBuilder {
 	workdir: PathBuf,
+	chdir: PathBuf,
 	allow_network: bool,
 	disabled: bool,
 	/// Caller-supplied read-only bind mounts (host path, sandbox
@@ -72,6 +73,7 @@ impl SandboxBuilder {
 		let disabled = sandbox_disabled();
 		Self {
 			workdir: workdir.into(),
+			chdir: PathBuf::from("/workdir"),
 			allow_network: false,
 			disabled,
 			extra_ro_binds: Vec::new(),
@@ -84,6 +86,7 @@ impl SandboxBuilder {
 	pub(crate) fn disabled_for_tests(workdir: impl Into<PathBuf>) -> Self {
 		Self {
 			workdir: workdir.into(),
+			chdir: PathBuf::from("/workdir"),
 			allow_network: false,
 			disabled: true,
 			extra_ro_binds: Vec::new(),
@@ -122,6 +125,15 @@ impl SandboxBuilder {
 	/// supports a compatibility alias at the worker boundary.
 	pub fn set_env(mut self, name: &'static str, value: impl Into<OsString>) -> Self {
 		self.set_env.push((name, value.into()));
+		self
+	}
+
+	/// Change the sandbox working directory. The default is `/workdir`,
+	/// matching the read-only worktree mount. Backends that must avoid
+	/// project-local config discovery can start from `/home/scanner`
+	/// while still reading files through absolute `/workdir/...` paths.
+	pub fn chdir(mut self, path: impl Into<PathBuf>) -> Self {
+		self.chdir = path.into();
 		self
 	}
 
@@ -182,7 +194,14 @@ impl SandboxBuilder {
 	pub fn build(&self, program: &str) -> Command {
 		if self.disabled {
 			let mut cmd = Command::new(program);
-			cmd.current_dir(&self.workdir);
+			// In the dev-only no-bwrap path, `/workdir` maps to the
+			// host worktree. Other sandbox-only directories (for
+			// example `/home/scanner`) have no host equivalent here, so
+			// leave the caller's current directory unchanged instead of
+			// trying to chdir to a path that exists only inside bwrap.
+			if self.chdir == Path::new("/workdir") {
+				cmd.current_dir(&self.workdir);
+			}
 			for (name, value) in &self.set_env {
 				cmd.env(name, value);
 			}
@@ -239,7 +258,7 @@ impl SandboxBuilder {
 
 		// Worktree: read-only.
 		cmd.arg("--ro-bind").arg(&self.workdir).arg("/workdir");
-		cmd.args(["--chdir", "/workdir"]);
+		cmd.arg("--chdir").arg(&self.chdir);
 
 		// Forwarded env vars. Skip those that aren't set on the host.
 		for name in &self.forward_env {
@@ -671,6 +690,40 @@ mod tests {
 			cmd.as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
 		assert!(args.iter().any(|a| a == "--share-net"), "args: {args:?}");
 		assert!(!args.iter().any(|a| a == "--unshare-net"), "args: {args:?}");
+	}
+
+	#[test]
+	fn chdir_emits_requested_sandbox_working_directory() {
+		let mut b = SandboxBuilder::new("/tmp");
+		b.disabled = false; // force the wrapped path for arg inspection.
+		let cmd = b.chdir("/home/scanner").build("/bin/true");
+		let args: Vec<String> =
+			cmd.as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+
+		assert!(
+			args.windows(2).any(|w| w[0] == "--chdir" && w[1] == "/home/scanner"),
+			"args: {args:?}"
+		);
+		assert!(
+			args.windows(2).any(|w| w[0] == "--ro-bind" && w[1] == "/tmp"),
+			"worktree bind must remain present when chdir changes: {args:?}"
+		);
+	}
+
+	#[test]
+	fn disabled_sandbox_maps_default_chdir_to_host_workdir_only() {
+		let workdir = tempfile::tempdir().unwrap();
+		let cmd = SandboxBuilder::disabled_for_tests(workdir.path()).build("/bin/true");
+		assert_eq!(cmd.as_std().get_current_dir(), Some(workdir.path()));
+
+		let cmd = SandboxBuilder::disabled_for_tests(workdir.path())
+			.chdir("/home/scanner")
+			.build("/bin/true");
+		assert_eq!(
+			cmd.as_std().get_current_dir(),
+			None,
+			"sandbox-only chdir paths should not be applied to bare commands",
+		);
 	}
 
 	#[test]
