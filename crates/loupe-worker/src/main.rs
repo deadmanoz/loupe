@@ -230,17 +230,14 @@ struct LlmRegistrationPlan {
 
 fn llm_registration_plan(
 	claude: AgentCliReadiness, codex: AgentCliReadiness, kimi: AgentCliReadiness,
-) -> Result<LlmRegistrationPlan> {
+) -> LlmRegistrationPlan {
 	let claude_ready = claude.ready();
 	let codex_ready = codex.ready();
 	let kimi_ready = kimi.ready();
-	if !claude_ready && !codex_ready && !kimi_ready {
-		anyhow::bail!("no authenticated verifier backend available");
-	}
-	Ok(LlmRegistrationPlan {
+	LlmRegistrationPlan {
 		discovery: claude_ready,
 		any_ready: claude_ready || codex_ready || kimi_ready,
-	})
+	}
 }
 
 async fn run_worker(args: RunArgs, cfg: WorkerConfig) -> Result<()> {
@@ -300,7 +297,7 @@ async fn run_worker(args: RunArgs, cfg: WorkerConfig) -> Result<()> {
 		compatible: kimi_compatible(),
 		auth: kimi_auth_available(),
 	};
-	let llm_plan = llm_registration_plan(claude_state, codex_state, kimi_state)?;
+	let llm_plan = llm_registration_plan(claude_state, codex_state, kimi_state);
 	let claude = claude_state.ready();
 	let codex = codex_state.ready();
 	let kimi = kimi_state.ready();
@@ -697,7 +694,7 @@ mod tests {
 		let not_ready = AgentCliReadiness { installed: false, compatible: true, auth: false };
 		let kimi = AgentCliReadiness { installed: true, compatible: true, auth: true };
 
-		let plan = llm_registration_plan(not_ready, not_ready, kimi).unwrap();
+		let plan = llm_registration_plan(not_ready, not_ready, kimi);
 
 		assert!(!plan.discovery, "Kimi must not enable discovery");
 		assert!(plan.any_ready, "Kimi should allow verify-only workers to start");
@@ -709,7 +706,7 @@ mod tests {
 		let codex = AgentCliReadiness { installed: true, compatible: true, auth: true };
 		let kimi = AgentCliReadiness { installed: true, compatible: true, auth: true };
 
-		let plan = llm_registration_plan(claude, codex, kimi).unwrap();
+		let plan = llm_registration_plan(claude, codex, kimi);
 
 		assert!(plan.discovery, "only ready Claude enables discovery");
 		assert!(plan.any_ready);
@@ -722,13 +719,13 @@ mod tests {
 		let incompatible_kimi =
 			AgentCliReadiness { installed: true, compatible: false, auth: true };
 
-		let err = llm_registration_plan(
+		let plan = llm_registration_plan(
 			installed_without_auth,
 			installed_without_auth,
 			incompatible_kimi,
-		)
-		.unwrap_err();
+		);
 
-		assert!(err.to_string().contains("no authenticated verifier backend"));
+		assert!(!plan.discovery);
+		assert!(!plan.any_ready);
 	}
 }
