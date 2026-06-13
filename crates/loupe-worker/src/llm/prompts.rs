@@ -174,6 +174,10 @@ You have these MCP tools available (provided by the loupe MCP server):
   you're verifying duplicates an earlier reported one.
 - `get_finding_by_id(id)` — full detail view of a prior finding.
 
+Backend note: this same verifier prompt is used by Claude, Codex,
+and Kimi. Do not emit a stdout-only verdict for any backend; the
+worker records verifier output only through the MCP tools above.
+
 Your workflow has two phases.
 
 PHASE 1 — VERDICT (mandatory, do this first):
@@ -361,6 +365,19 @@ mod tests {
 		assert!(
 			!VERIFY.contains("validate_poc"),
 			"verify prompt must NOT reference validate_poc (discovery tool)"
+		);
+	}
+
+	#[test]
+	fn verify_prompt_mentions_kimi_without_discovery_tools() {
+		let collapsed: String = VERIFY.split_whitespace().collect::<Vec<_>>().join(" ");
+		assert!(
+			collapsed.contains("Claude, Codex, and Kimi"),
+			"verify prompt must make Kimi a first-party verifier backend",
+		);
+		assert!(
+			!VERIFY.contains("submit_finding") && !VERIFY.contains("validate_poc"),
+			"Kimi verifier guidance must not reference discovery-only tools",
 		);
 	}
 

@@ -5,23 +5,26 @@
 //! tool loop (the `claude` CLI does this for us; an HTTP backend would
 //! manage one explicitly), and returns the model's final text response.
 //!
-//! Two concrete impls today:
+//! Concrete impls today:
 //!
 //! - [`ClaudeCliBackend`] shells out to Anthropic's `claude` CLI.
 //!   Carries optional MCP context so each invocation can call back
 //!   into `loupe-worker mcp-serve` over stdio JSON-RPC — used by the
 //!   discovery scanner to query prior findings and submit new ones.
-//! - [`CodexCliBackend`] shells out to OpenAI's `codex` CLI. No MCP
-//!   plumbing yet; used by the cross-model verifier where the prompt
-//!   is self-contained and the only output is a JSON verdict.
+//! - [`CodexCliBackend`] shells out to OpenAI's `codex` CLI. Carries
+//!   optional MCP context for verify-mode verdict submission.
+//! - [`KimiCliBackend`] shells out to Moonshot's `kimi` CLI. Carries
+//!   optional MCP context for verify-mode verdict submission; Kimi is
+//!   verifier-only until discovery submission is proven separately.
 //!
 //! Picking between them at runtime: see [`build_verifier_backend`],
-//! which probes PATH for `codex` and falls back to `claude` so a
-//! cross-model second opinion happens when both are available
-//! without mandating both.
+//! which probes authenticated CLIs in preference order `codex`,
+//! `kimi`, then `claude` so a cross-model second opinion happens
+//! when available without mandating every CLI.
 
 pub mod claude_cli;
 pub mod codex_cli;
+pub mod kimi_cli;
 pub mod mcp;
 pub mod prompts;
 
@@ -34,6 +37,7 @@ use std::time::Duration;
 use anyhow::Result;
 pub use claude_cli::ClaudeCliBackend;
 pub use codex_cli::CodexCliBackend;
+pub use kimi_cli::{kimi_auth_available, kimi_available, kimi_compatible, KimiCliBackend};
 pub use mcp::{McpContext, McpTlsSource};
 use tokio_util::sync::CancellationToken;
 
@@ -165,6 +169,20 @@ pub trait LlmBackend: Send + Sync {
 	async fn run(&self, req: LlmRequest) -> Result<LlmResponse>;
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifierBackendReadiness {
+	pub codex: bool,
+	pub kimi: bool,
+	pub claude: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifierBackendAgents {
+	pub codex: CliModelConfig,
+	pub kimi: CliModelConfig,
+	pub claude: CliModelConfig,
+}
+
 /// Probe PATH for `claude --version`. Returns `true` only if the
 /// invocation succeeds — a missing binary, non-zero exit, or any IO
 /// error all read as "not available."
@@ -263,18 +281,18 @@ fn env_present(name: &str) -> bool {
 	env_value(name).is_some()
 }
 
-fn env_value(name: &str) -> Option<OsString> {
+pub(crate) fn env_value(name: &str) -> Option<OsString> {
 	std::env::var_os(name).filter(|v| !v.is_empty())
 }
 
-fn home_path(child: &str) -> Option<PathBuf> {
+pub(crate) fn home_path(child: &str) -> Option<PathBuf> {
 	std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(child))
 }
 
-/// Build the verifier's [`LlmBackend`]. Prefers codex (cross-model
-/// second opinion is the whole point of the verifier flow); falls
-/// back to claude when codex isn't installed so single-CLI hosts
-/// still get *some* verifier coverage even if it's same-family.
+/// Build the verifier's [`LlmBackend`]. Prefers codex, then Kimi,
+/// then claude. Cross-family verification is the point of the
+/// verifier flow, but single-CLI hosts still get *some* verifier
+/// coverage via the claude fallback.
 ///
 /// `mcp` (optional) attaches the loupe MCP server to the backend's
 /// per-call invocation. Required for the verify-mode tool surface
@@ -287,30 +305,43 @@ fn home_path(child: &str) -> Option<PathBuf> {
 /// Logs the choice at info level so operators can see which backend
 /// is actually verifying without having to inspect process listings.
 pub fn build_verifier_backend(
-	mcp: Option<McpContext>, codex_ready: bool, claude_ready: bool, codex_agent: CliModelConfig,
-	claude_agent: CliModelConfig, log_agent_output: bool,
+	mcp: Option<McpContext>, readiness: VerifierBackendReadiness, agents: VerifierBackendAgents,
+	log_agent_output: bool,
 ) -> Result<Arc<dyn LlmBackend>> {
-	if codex_ready {
+	if readiness.codex {
 		tracing::info!(
-			model = %codex_agent.model,
-			effort = %codex_agent.effort,
+			model = %agents.codex.model,
+			effort = %agents.codex.effort,
 			"verifier backend: codex (cross-model second opinion)"
 		);
 		let mut backend = CodexCliBackend::new()
-			.with_agent_config(codex_agent)
+			.with_agent_config(agents.codex)
 			.with_log_agent_output(log_agent_output);
 		if let Some(ctx) = mcp {
 			backend = backend.with_mcp_context(ctx);
 		}
 		Ok(Arc::new(backend))
-	} else if claude_ready {
+	} else if readiness.kimi {
 		tracing::info!(
-			model = %claude_agent.model,
-			effort = %claude_agent.effort,
-			"verifier backend: claude (codex unavailable; same-family fallback)"
+			model = %agents.kimi.model,
+			effort = %agents.kimi.effort,
+			"verifier backend: kimi (codex unavailable; cross-model second opinion)"
+		);
+		let mut backend = KimiCliBackend::new()
+			.with_agent_config(agents.kimi)
+			.with_log_agent_output(log_agent_output);
+		if let Some(ctx) = mcp {
+			backend = backend.with_mcp_context(ctx);
+		}
+		Ok(Arc::new(backend))
+	} else if readiness.claude {
+		tracing::info!(
+			model = %agents.claude.model,
+			effort = %agents.claude.effort,
+			"verifier backend: claude (codex and kimi unavailable; same-family fallback)"
 		);
 		let mut backend = ClaudeCliBackend::new()
-			.with_agent_config(claude_agent)
+			.with_agent_config(agents.claude)
 			.with_log_agent_output(log_agent_output);
 		if let Some(ctx) = mcp {
 			backend = backend.with_mcp_context(ctx);
@@ -413,19 +444,55 @@ mod tests {
 	}
 
 	#[test]
-	fn verifier_backend_prefers_codex_then_claude() {
+	fn verifier_backend_prefers_codex_then_kimi_then_claude() {
 		let codex = CliModelConfig { model: "gpt-test".into(), effort: "xhigh".into() };
+		let kimi = CliModelConfig { model: "kimi-test".into(), effort: "xhigh".into() };
 		let claude = CliModelConfig { model: "claude-test".into(), effort: "max".into() };
-		let backend =
-			build_verifier_backend(None, true, true, codex.clone(), claude.clone(), false).unwrap();
+		let backend = build_verifier_backend(
+			None,
+			VerifierBackendReadiness { codex: true, kimi: true, claude: true },
+			VerifierBackendAgents {
+				codex: codex.clone(),
+				kimi: kimi.clone(),
+				claude: claude.clone(),
+			},
+			false,
+		)
+		.unwrap();
 		assert_eq!(backend.id(), "codex-cli");
 
-		let backend =
-			build_verifier_backend(None, false, true, codex.clone(), claude.clone(), false)
-				.unwrap();
+		let backend = build_verifier_backend(
+			None,
+			VerifierBackendReadiness { codex: false, kimi: true, claude: true },
+			VerifierBackendAgents {
+				codex: codex.clone(),
+				kimi: kimi.clone(),
+				claude: claude.clone(),
+			},
+			false,
+		)
+		.unwrap();
+		assert_eq!(backend.id(), "kimi-cli");
+
+		let backend = build_verifier_backend(
+			None,
+			VerifierBackendReadiness { codex: false, kimi: false, claude: true },
+			VerifierBackendAgents {
+				codex: codex.clone(),
+				kimi: kimi.clone(),
+				claude: claude.clone(),
+			},
+			false,
+		)
+		.unwrap();
 		assert_eq!(backend.id(), "claude-cli");
 
-		let err = match build_verifier_backend(None, false, false, codex, claude, false) {
+		let err = match build_verifier_backend(
+			None,
+			VerifierBackendReadiness { codex: false, kimi: false, claude: false },
+			VerifierBackendAgents { codex, kimi, claude },
+			false,
+		) {
 			Ok(_) => panic!("missing verifier backend should be rejected"),
 			Err(e) => e,
 		};

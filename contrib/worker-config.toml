@@ -38,6 +38,10 @@ effort = "max"
 model = "gpt-5.5"
 effort = "xhigh"
 
+[agents.kimi]
+model = "kimi-for-coding"
+effort = "xhigh"
+
 [scanner_defaults]
 max_concurrent_files = 8
 max_file_bytes = 2097152

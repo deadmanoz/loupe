@@ -267,6 +267,19 @@ pub async fn run_stdio_server(
 	client: Arc<ServerClient>, repo_id: i64, job_id: Option<i64>, finding_id: Option<i64>,
 	workdir: PathBuf,
 ) -> Result<()> {
+	let stdin = std::io::stdin();
+	let stdout = std::io::stdout();
+	run_io_server(client, repo_id, job_id, finding_id, workdir, stdin.lock(), stdout.lock()).await
+}
+
+pub(crate) async fn run_io_server<R, W>(
+	client: Arc<ServerClient>, repo_id: i64, job_id: Option<i64>, finding_id: Option<i64>,
+	workdir: PathBuf, reader: R, mut writer: W,
+) -> Result<()>
+where
+	R: BufRead,
+	W: Write,
+{
 	let verify = match (finding_id, job_id) {
 		(Some(fid), Some(_)) => Some(VerifySessionState {
 			finding_id: fid,
@@ -280,10 +293,8 @@ pub async fn run_stdio_server(
 		(None, _) => None,
 	};
 	let session = Arc::new(Session { client, repo_id, job_id, workdir, verify });
-	let stdin = std::io::stdin();
-	let mut stdout = std::io::stdout();
 
-	for line in stdin.lock().lines() {
+	for line in reader.lines() {
 		let line = line?;
 		if line.trim().is_empty() {
 			continue;
@@ -294,7 +305,7 @@ pub async fn run_stdio_server(
 			Ok(r) => r,
 			Err(e) => {
 				write_response(
-					&mut stdout,
+					&mut writer,
 					&Response::err(Value::Null, -32700, format!("parse error: {e}")),
 				)?;
 				continue;
@@ -305,7 +316,7 @@ pub async fn run_stdio_server(
 		let Some(id) = request.id.clone() else { continue };
 
 		let response = handle_request(&session, &request, id).await;
-		write_response(&mut stdout, &response)?;
+		write_response(&mut writer, &response)?;
 	}
 
 	if session.verify.is_some() {
@@ -1124,7 +1135,20 @@ async fn flush_verify_session(session: &Arc<Session>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+	use std::io::Cursor;
+
+	use loupe_proto::{VerdictSubmission, PROTOCOL_VERSION_HEADER};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::TcpListener;
+	use tokio::sync::oneshot;
+
 	use super::*;
+
+	struct CapturedHttpRequest {
+		path: String,
+		protocol_header: Option<String>,
+		body: Value,
+	}
 
 	#[test]
 	fn tool_catalogue_round_trips_through_json() {
@@ -1209,6 +1233,123 @@ mod tests {
 				inner: tokio::sync::Mutex::new(VerifySessionInner::default()),
 			}),
 		})
+	}
+
+	#[tokio::test]
+	async fn run_io_server_flushes_verify_verdict_to_http() {
+		let (base, captured) = serve_verdict_recorder().await;
+		let client = Arc::new(ServerClient::from_parts(reqwest::Client::new(), base));
+		let workdir = tempfile::tempdir().unwrap();
+		let request = json!({
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "tools/call",
+			"params": {
+				"name": "submit_verdict",
+				"arguments": {
+					"verdict": "dismissed",
+					"notes": "not exploitable as reported",
+					"protocol_version": LOUPE_MCP_PROTOCOL_VERSION,
+				},
+			},
+		})
+		.to_string()
+			+ "\n";
+		let mut output = Vec::new();
+
+		run_io_server(
+			client,
+			9,
+			Some(42),
+			Some(7),
+			workdir.path().to_path_buf(),
+			Cursor::new(request),
+			&mut output,
+		)
+		.await
+		.expect("stdio server should flush verdict");
+
+		let response_text = String::from_utf8(output).expect("MCP response must be UTF-8");
+		assert!(response_text.contains("Verdict locked: dismissed"), "got: {response_text}");
+
+		let captured = captured.await.expect("HTTP recorder should receive verdict");
+		assert_eq!(captured.path, "/v1/jobs/42/verdict");
+		let expected_protocol = loupe_proto::PROTOCOL_VERSION.to_string();
+		assert_eq!(captured.protocol_header.as_deref(), Some(expected_protocol.as_str()));
+		let submitted: VerdictSubmission =
+			serde_json::from_value(captured.body).expect("verdict submission JSON");
+		assert_eq!(submitted.protocol_version, loupe_proto::PROTOCOL_VERSION);
+		assert_eq!(
+			submitted.verdict,
+			loupe_core::Verdict::Dismissed {
+				notes: Some("not exploitable as reported".to_owned()),
+			},
+		);
+	}
+
+	async fn serve_verdict_recorder() -> (reqwest::Url, oneshot::Receiver<CapturedHttpRequest>) {
+		let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+		let addr = listener.local_addr().expect("test server addr");
+		let (tx, rx) = oneshot::channel();
+		tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.expect("accept verdict request");
+			let (path, protocol_header, body) = read_http_json_request(&mut stream).await;
+			let response = format!(
+				"HTTP/1.1 204 No Content\r\n{}: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+				PROTOCOL_VERSION_HEADER,
+				loupe_proto::PROTOCOL_VERSION,
+			);
+			stream.write_all(response.as_bytes()).await.expect("write verdict response");
+			let _ = tx.send(CapturedHttpRequest { path, protocol_header, body });
+		});
+		(reqwest::Url::parse(&format!("http://{addr}/")).expect("test server URL"), rx)
+	}
+
+	async fn read_http_json_request(
+		stream: &mut tokio::net::TcpStream,
+	) -> (String, Option<String>, Value) {
+		let mut buf = Vec::new();
+		let header_end = loop {
+			if let Some(idx) = find_subsequence(&buf, b"\r\n\r\n") {
+				break idx;
+			}
+			let mut chunk = [0_u8; 1024];
+			let n = stream.read(&mut chunk).await.expect("read request");
+			assert_ne!(n, 0, "connection closed before headers");
+			buf.extend_from_slice(&chunk[..n]);
+		};
+		let headers = String::from_utf8(buf[..header_end].to_vec()).expect("ASCII headers");
+		let mut lines = headers.lines();
+		let request_line = lines.next().expect("request line");
+		let path = request_line.split_whitespace().nth(1).expect("request path").to_owned();
+		let mut content_len = 0_usize;
+		let mut protocol_header = None;
+		for line in lines {
+			let Some((name, value)) = line.split_once(':') else {
+				continue;
+			};
+			if name.eq_ignore_ascii_case("content-length") {
+				content_len = value.trim().parse().expect("content-length");
+			}
+			if name.eq_ignore_ascii_case(PROTOCOL_VERSION_HEADER) {
+				protocol_header = Some(value.trim().to_owned());
+			}
+		}
+
+		let body_start = header_end + 4;
+		while buf.len() < body_start + content_len {
+			let mut chunk = [0_u8; 1024];
+			let n = stream.read(&mut chunk).await.expect("read body");
+			assert_ne!(n, 0, "connection closed before body");
+			buf.extend_from_slice(&chunk[..n]);
+		}
+		let body = serde_json::from_slice(&buf[body_start..body_start + content_len])
+			.expect("JSON request body");
+		(path, protocol_header, body)
+	}
+
+	fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+		haystack.windows(needle.len()).position(|window| window == needle)
 	}
 
 	#[tokio::test]

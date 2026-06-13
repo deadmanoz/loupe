@@ -5,7 +5,7 @@
 //! - `run` (default when no subcommand is given): the long-running
 //!   worker loop — leases jobs, runs scanners, submits findings.
 //! - `mcp-serve`: a one-shot stdio MCP server, spawned as a child of
-//!   `claude` for the duration of one discovery / validation call.
+//!   an agent CLI for the duration of one discovery / validation call.
 //!   Talks to the same `loupe-server` over the same mTLS cert; the
 //!   only difference is the surface (JSON-RPC over stdio vs. the
 //!   long-poll lease loop).
@@ -18,7 +18,8 @@ use clap::{Parser, Subcommand};
 use loupe_worker::config::{LoggingConfig, WorkerConfig, WorkerConfigOverrides};
 use loupe_worker::llm::{
 	bkb_mcp_available, build_verifier_backend, claude_auth_available, claude_available,
-	codex_auth_available, codex_available, ClaudeCliBackend, McpContext, McpTlsSource,
+	codex_auth_available, codex_available, kimi_auth_available, kimi_available, kimi_compatible,
+	ClaudeCliBackend, McpContext, McpTlsSource, VerifierBackendAgents, VerifierBackendReadiness,
 };
 use loupe_worker::scanners::{LlmCodeReviewScanner, LlmVerifierScanner, RegexSecretsScanner};
 use loupe_worker::{mcp, sandbox, RepoCache, Runner, Scanner, ServerClient};
@@ -114,6 +115,12 @@ struct RunArgs {
 	/// Codex reasoning effort: none, low, medium, high, or xhigh.
 	#[arg(long, env = "LOUPE_CODEX_EFFORT")]
 	codex_effort: Option<String>,
+	/// Kimi model for every Kimi-backed invocation.
+	#[arg(long, env = "LOUPE_KIMI_MODEL")]
+	kimi_model: Option<String>,
+	/// Kimi thinking effort: low, medium, high, or xhigh.
+	#[arg(long, env = "LOUPE_KIMI_EFFORT")]
+	kimi_effort: Option<String>,
 	/// Fleet-wide default for concurrent per-file LLM sessions.
 	#[arg(long, env = "LOUPE_MAX_CONCURRENT_FILES")]
 	max_concurrent_files: Option<usize>,
@@ -202,6 +209,40 @@ async fn main() -> Result<()> {
 	}
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AgentCliReadiness {
+	installed: bool,
+	compatible: bool,
+	auth: bool,
+}
+
+impl AgentCliReadiness {
+	fn ready(self) -> bool {
+		self.installed && self.compatible && self.auth
+	}
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LlmRegistrationPlan {
+	discovery: bool,
+	any_ready: bool,
+}
+
+fn llm_registration_plan(
+	claude: AgentCliReadiness, codex: AgentCliReadiness, kimi: AgentCliReadiness,
+) -> Result<LlmRegistrationPlan> {
+	let claude_ready = claude.ready();
+	let codex_ready = codex.ready();
+	let kimi_ready = kimi.ready();
+	if !claude_ready && !codex_ready && !kimi_ready {
+		anyhow::bail!("no authenticated verifier backend available");
+	}
+	Ok(LlmRegistrationPlan {
+		discovery: claude_ready,
+		any_ready: claude_ready || codex_ready || kimi_ready,
+	})
+}
+
 async fn run_worker(args: RunArgs, cfg: WorkerConfig) -> Result<()> {
 	let server_url = cfg
 		.server_url
@@ -239,37 +280,65 @@ async fn run_worker(args: RunArgs, cfg: WorkerConfig) -> Result<()> {
 	// - authenticated `claude` → discovery scanner (only claude has
 	//   the MCP `--mcp-config` plumbing today, so it owns submission
 	//   via the loupe MCP server).
-	// - authenticated `claude` or `codex` → verifier scanner (codex
-	//   preferred for a true cross-model second opinion; claude
-	//   fallback when codex is not ready).
+	// - authenticated `codex`, `kimi`, or `claude` → verifier scanner
+	//   (codex preferred, then Kimi, then claude fallback).
 	// - no authenticated CLI → hard-fatal at startup. Docker images
 	//   can install both CLIs, but missing API keys should fail before
 	//   a worker leases jobs.
-	let claude_installed = claude_available();
-	let codex_installed = codex_available();
-	let claude_auth = claude_auth_available();
-	let codex_auth = codex_auth_available();
-	let claude = claude_installed && claude_auth;
-	let codex = codex_installed && codex_auth;
-	if !claude && !codex {
+	let claude_state = AgentCliReadiness {
+		installed: claude_available(),
+		compatible: true,
+		auth: claude_auth_available(),
+	};
+	let codex_state = AgentCliReadiness {
+		installed: codex_available(),
+		compatible: true,
+		auth: codex_auth_available(),
+	};
+	let kimi_state = AgentCliReadiness {
+		installed: kimi_available(),
+		compatible: kimi_compatible(),
+		auth: kimi_auth_available(),
+	};
+	let llm_plan = llm_registration_plan(claude_state, codex_state, kimi_state)?;
+	let claude = claude_state.ready();
+	let codex = codex_state.ready();
+	let kimi = kimi_state.ready();
+	if !llm_plan.any_ready {
 		anyhow::bail!(
 			"no authenticated LLM agent CLI available \
-			 (claude: installed={}, auth={}; codex: installed={}, auth={}). \
+			 (claude: installed={}, auth={}; codex: installed={}, auth={}; \
+			 kimi: installed={}, compatible={}, auth={}). \
 			 Install at least one CLI and provide its API key before starting the worker.",
-			claude_installed,
-			claude_auth,
-			codex_installed,
-			codex_auth,
+			claude_state.installed,
+			claude_state.auth,
+			codex_state.installed,
+			codex_state.auth,
+			kimi_state.installed,
+			kimi_state.compatible,
+			kimi_state.auth,
 		);
 	}
-	if claude_installed && !claude_auth {
+	if claude_state.installed && !claude_state.auth {
 		tracing::warn!(
 			"`claude` is installed but no ANTHROPIC_API_KEY or ~/.claude.json auth was found"
 		);
 	}
-	if codex_installed && !codex_auth {
+	if codex_state.installed && !codex_state.auth {
 		tracing::warn!(
 			"`codex` is installed but no CODEX_API_KEY, OPENAI_API_KEY, or codex auth.json was found"
+		);
+	}
+	if kimi_state.installed && !kimi_state.compatible {
+		tracing::warn!(
+			"`kimi` is installed but this CLI version does not expose the expected \
+			 --prompt, --output-format, --yolo, and model flags"
+		);
+	}
+	if kimi_state.installed && kimi_state.compatible && !kimi_state.auth {
+		tracing::warn!(
+			"`kimi` is installed but no KIMI_MODEL_API_KEY or ~/.kimi-code credential/config \
+			 provider api_key was found"
 		);
 	}
 	// bwrap is the security boundary for every agent subprocess; if
@@ -320,7 +389,7 @@ async fn run_worker(args: RunArgs, cfg: WorkerConfig) -> Result<()> {
 		bkb_api_url: cfg.bkb.api_url.clone(),
 	};
 
-	if claude {
+	if llm_plan.discovery {
 		let backend = Arc::new(
 			ClaudeCliBackend::new()
 				.with_agent_config(cfg.agents.claude.clone())
@@ -347,10 +416,12 @@ async fn run_worker(args: RunArgs, cfg: WorkerConfig) -> Result<()> {
 	// has no way to commit a verdict.
 	let backend = build_verifier_backend(
 		Some(mcp_ctx),
-		codex,
-		claude,
-		cfg.agents.codex.clone(),
-		cfg.agents.claude.clone(),
+		VerifierBackendReadiness { codex, kimi, claude },
+		VerifierBackendAgents {
+			codex: cfg.agents.codex.clone(),
+			kimi: cfg.agents.kimi.clone(),
+			claude: cfg.agents.claude.clone(),
+		},
 		cfg.logging.agent_output,
 	)?;
 	scanners.push(Arc::new(LlmVerifierScanner::new(backend)));
@@ -426,6 +497,8 @@ fn load_worker_config(args: &RunArgs) -> Result<WorkerConfig> {
 			claude_effort: args.claude_effort.clone(),
 			codex_model: args.codex_model.clone(),
 			codex_effort: args.codex_effort.clone(),
+			kimi_model: args.kimi_model.clone(),
+			kimi_effort: args.kimi_effort.clone(),
 			max_concurrent_files: args.max_concurrent_files,
 			max_file_bytes: args.max_file_bytes,
 			per_request_timeout_seconds: args.per_request_timeout_seconds,
@@ -617,5 +690,45 @@ mod tests {
 			};
 
 		assert!(err.to_string().contains("LOUPE_WORKER_CERT_PEM"));
+	}
+
+	#[test]
+	fn llm_registration_accepts_kimi_only_verifier_without_discovery() {
+		let not_ready = AgentCliReadiness { installed: false, compatible: true, auth: false };
+		let kimi = AgentCliReadiness { installed: true, compatible: true, auth: true };
+
+		let plan = llm_registration_plan(not_ready, not_ready, kimi).unwrap();
+
+		assert!(!plan.discovery, "Kimi must not enable discovery");
+		assert!(plan.any_ready, "Kimi should allow verify-only workers to start");
+	}
+
+	#[test]
+	fn llm_registration_keeps_discovery_claude_only() {
+		let claude = AgentCliReadiness { installed: true, compatible: true, auth: true };
+		let codex = AgentCliReadiness { installed: true, compatible: true, auth: true };
+		let kimi = AgentCliReadiness { installed: true, compatible: true, auth: true };
+
+		let plan = llm_registration_plan(claude, codex, kimi).unwrap();
+
+		assert!(plan.discovery, "only ready Claude enables discovery");
+		assert!(plan.any_ready);
+	}
+
+	#[test]
+	fn llm_registration_rejects_unready_clis() {
+		let installed_without_auth =
+			AgentCliReadiness { installed: true, compatible: true, auth: false };
+		let incompatible_kimi =
+			AgentCliReadiness { installed: true, compatible: false, auth: true };
+
+		let err = llm_registration_plan(
+			installed_without_auth,
+			installed_without_auth,
+			incompatible_kimi,
+		)
+		.unwrap_err();
+
+		assert!(err.to_string().contains("no authenticated verifier backend"));
 	}
 }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::llm::claude_cli::{DEFAULT_CLAUDE_EFFORT, DEFAULT_CLAUDE_MODEL};
 use crate::llm::codex_cli::{DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL};
+use crate::llm::kimi_cli::{DEFAULT_KIMI_EFFORT, DEFAULT_KIMI_MODEL};
 use crate::llm::mcp::DEFAULT_BKB_API_URL;
 use crate::llm::{CliModelConfig, DEFAULT_REQUEST_TIMEOUT};
 use crate::runner::DEFAULT_MAX_WORKDIR_BYTES;
@@ -59,6 +60,7 @@ pub struct LoggingConfig {
 pub struct AgentsConfig {
 	pub claude: CliModelConfig,
 	pub codex: CliModelConfig,
+	pub kimi: CliModelConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,8 @@ pub struct WorkerConfigOverrides {
 	pub claude_effort: Option<String>,
 	pub codex_model: Option<String>,
 	pub codex_effort: Option<String>,
+	pub kimi_model: Option<String>,
+	pub kimi_effort: Option<String>,
 	pub max_concurrent_files: Option<usize>,
 	pub max_file_bytes: Option<u64>,
 	pub per_request_timeout_seconds: Option<u64>,
@@ -164,6 +168,8 @@ pub struct AgentsSection {
 	pub claude: AgentSection,
 	#[serde(default)]
 	pub codex: AgentSection,
+	#[serde(default)]
+	pub kimi: AgentSection,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -252,6 +258,12 @@ impl WorkerConfig {
 		if let Some(v) = file.agents.codex.effort {
 			self.agents.codex.effort = v;
 		}
+		if let Some(v) = file.agents.kimi.model {
+			self.agents.kimi.model = v;
+		}
+		if let Some(v) = file.agents.kimi.effort {
+			self.agents.kimi.effort = v;
+		}
 		if let Some(v) = file.scanner_defaults.max_concurrent_files {
 			self.scanner_defaults.max_concurrent_files = v;
 		}
@@ -313,6 +325,12 @@ impl WorkerConfig {
 		if let Some(v) = overrides.codex_effort {
 			self.agents.codex.effort = v;
 		}
+		if let Some(v) = overrides.kimi_model {
+			self.agents.kimi.model = v;
+		}
+		if let Some(v) = overrides.kimi_effort {
+			self.agents.kimi.effort = v;
+		}
 		if let Some(v) = overrides.max_concurrent_files {
 			self.scanner_defaults.max_concurrent_files = v;
 		}
@@ -330,6 +348,7 @@ impl WorkerConfig {
 	fn validate(&self) -> Result<()> {
 		validate_nonempty("agents.claude.model", &self.agents.claude.model)?;
 		validate_nonempty("agents.codex.model", &self.agents.codex.model)?;
+		validate_nonempty("agents.kimi.model", &self.agents.kimi.model)?;
 		validate_effort(
 			"agents.claude.effort",
 			&self.agents.claude.effort,
@@ -339,6 +358,11 @@ impl WorkerConfig {
 			"agents.codex.effort",
 			&self.agents.codex.effort,
 			&["none", "low", "medium", "high", "xhigh"],
+		)?;
+		validate_effort(
+			"agents.kimi.effort",
+			&self.agents.kimi.effort,
+			&["low", "medium", "high", "xhigh"],
 		)?;
 		validate_effort(
 			"logging.level",
@@ -388,6 +412,10 @@ impl Default for WorkerConfig {
 				codex: CliModelConfig {
 					model: DEFAULT_CODEX_MODEL.to_owned(),
 					effort: DEFAULT_CODEX_EFFORT.to_owned(),
+				},
+				kimi: CliModelConfig {
+					model: DEFAULT_KIMI_MODEL.to_owned(),
+					effort: DEFAULT_KIMI_EFFORT.to_owned(),
 				},
 			},
 			scanner_defaults: LlmScannerConfig {
@@ -465,6 +493,8 @@ mod tests {
 		assert_eq!(cfg.agents.claude.effort, "max");
 		assert_eq!(cfg.agents.codex.model, "gpt-5.5");
 		assert_eq!(cfg.agents.codex.effort, "xhigh");
+		assert_eq!(cfg.agents.kimi.model, "kimi-for-coding");
+		assert_eq!(cfg.agents.kimi.effort, "xhigh");
 		assert_eq!(cfg.scanner_defaults.max_file_bytes, 2 * 1024 * 1024);
 		assert_eq!(cfg.bkb.api_url, "https://bitcoinknowledge.dev");
 	}
@@ -505,6 +535,10 @@ effort = "xhigh"
 model = "gpt-custom"
 effort = "high"
 
+[agents.kimi]
+model = "kimi-custom"
+effort = "medium"
+
 [scanner_defaults]
 max_concurrent_files = 2
 max_file_bytes = 1234
@@ -533,6 +567,8 @@ api_url = "https://bkb.example.test"
 		assert_eq!(cfg.agents.claude.effort, "xhigh");
 		assert_eq!(cfg.agents.codex.model, "gpt-custom");
 		assert_eq!(cfg.agents.codex.effort, "high");
+		assert_eq!(cfg.agents.kimi.model, "kimi-custom");
+		assert_eq!(cfg.agents.kimi.effort, "medium");
 		assert_eq!(cfg.scanner_defaults.max_concurrent_files, 2);
 		assert_eq!(cfg.scanner_defaults.max_file_bytes, 1234);
 		assert_eq!(cfg.scanner_defaults.per_request_timeout, Duration::from_secs(99));
@@ -549,6 +585,10 @@ api_url = "https://bkb.example.test"
 [agents.codex]
 model = "from-file"
 effort = "low"
+
+[agents.kimi]
+model = "kimi-from-file"
+effort = "low"
 "#,
 		)
 		.unwrap();
@@ -558,6 +598,8 @@ effort = "low"
 			WorkerConfigOverrides {
 				codex_model: Some("from-env".to_owned()),
 				codex_effort: Some("xhigh".to_owned()),
+				kimi_model: Some("kimi-from-env".to_owned()),
+				kimi_effort: Some("high".to_owned()),
 				..WorkerConfigOverrides::default()
 			},
 		)
@@ -565,6 +607,8 @@ effort = "low"
 
 		assert_eq!(cfg.agents.codex.model, "from-env");
 		assert_eq!(cfg.agents.codex.effort, "xhigh");
+		assert_eq!(cfg.agents.kimi.model, "kimi-from-env");
+		assert_eq!(cfg.agents.kimi.effort, "high");
 	}
 
 	#[test]
@@ -585,5 +629,12 @@ effort = "low"
 		)
 		.unwrap_err();
 		assert!(err.to_string().contains("agents.codex.effort"), "got: {err}");
+
+		let err = WorkerConfig::load(
+			None,
+			WorkerConfigOverrides { kimi_effort: Some("max".to_owned()), ..Default::default() },
+		)
+		.unwrap_err();
+		assert!(err.to_string().contains("agents.kimi.effort"), "got: {err}");
 	}
 }
