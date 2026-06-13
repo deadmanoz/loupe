@@ -62,6 +62,16 @@ Before installing, the host needs:
   For API-key auth, set `CODEX_API_KEY`; `OPENAI_API_KEY` remains a
   compatibility alias in the Docker deploy helper.
   See https://github.com/openai/codex for install instructions.
+- **`kimi` CLI** (optional) on PATH on every machine running
+  `loupe-worker` *with the LLM verifier enabled*. Kimi is verifier-only:
+  discovery still requires `claude` because finding submission fans out
+  through Claude's proven MCP path. The verifier preference order is
+  `codex`, then `kimi`, then `claude`. The worker requires a compatible
+  Kimi Code CLI exposing `--prompt`, `--output-format`, `--yolo`, and
+  `--model`, plus either `KIMI_MODEL_API_KEY` or non-interactive auth under
+  `~/.kimi-code` (`credentials/` or a provider `api_key` in
+  `config.toml`). For install instructions, see
+  https://github.com/MoonshotAI/kimi-code.
 - **`bkb-mcp`** (optional) on PATH on workers scanning bitcoin /
   lightning / cashu codebases. When the binary is present at startup,
   the discovery agent's per-call MCP config gets a second server
@@ -249,21 +259,21 @@ loupe-worker run --config /etc/loupe/worker.config.toml
 ```
 
 The worker config owns non-secret runtime settings: server URL, TLS
-file paths, cache settings, logging, Claude/Codex model + effort,
+file paths, cache settings, logging, Claude/Codex/Kimi model + effort,
 scanner defaults, and BKB API URL. CLI flags and matching env vars
 override the config. API keys and PEM contents still belong in env or
 secret files.
 
-The worker auto-detects authenticated `claude` and `codex` CLIs at
+The worker auto-detects authenticated `claude`, `codex`, and `kimi` CLIs at
 startup and wires the LLM scanners accordingly:
 
 - **authenticated `claude`** → discovery scanner advertises `scan:llm`
   (claude owns submission via the loupe MCP server's
   `submit_finding` tool).
-- **authenticated `claude` or `codex`** → verifier scanner advertises
-  `verify:llm`. Codex is preferred when both are ready so the second
-  opinion comes from a different model family than discovery; claude
-  is the fallback when codex is not ready.
+- **authenticated `codex`, `kimi`, or `claude`** → verifier scanner
+  advertises `verify:llm`. Codex is preferred when ready, Kimi is next,
+  and Claude is the fallback when neither cross-family verifier is
+  ready.
 - **No authenticated agent CLI** → worker refuses to start. A
   "regex-only" loupe-worker isn't a deployment we want operators to
   fall into by accident; install at least one agent CLI and provide
@@ -273,8 +283,9 @@ startup and wires the LLM scanners accordingly:
 > metered, or rate-limited usage. The discovery scanner currently uses
 > `claude-cli` and can launch one Claude agent session per discovered
 > source file, so large repositories may trigger hundreds or thousands
-> of Claude CLI invocations. `codex` is used for verifier jobs after a
-> finding already exists. Actual cost or quota impact depends on the
+> of Claude CLI invocations. `codex`, `kimi`, or `claude` can be used
+> for verifier jobs after a finding already exists. Actual cost or quota
+> impact depends on the
 > provider, model, account plan, retries, failed-call accounting, and
 > token usage. Run a small test repository or narrow scanner
 > configuration first if usage limits matter.
@@ -516,13 +527,15 @@ in `validating`). The full state machine + reaper details are in
 `ARCH.md` and the `submit_verdict` / `complete` handlers in
 `crates/loupe-server/src/routes/jobs.rs`.
 
-A worker with `codex` (or just `claude`) on PATH advertises
-`verify:llm` automatically — see step 5 for backend selection. A
+A worker with authenticated `codex`, `kimi`, or `claude` on PATH
+advertises `verify:llm` automatically; see step 5 for backend
+selection. A
 deployment can run discovery and verifier on the same worker, on
 separate workers, or share a single worker with both — the lease
 loop matches by capability, not by binary. To force role separation,
-install only `claude` on the discovery hosts and only `codex` on the
-verifier hosts; the auto-detect picks the matching capability tags.
+install only `claude` on the discovery hosts and only `codex` or `kimi`
+on the verifier hosts; the auto-detect picks the matching capability
+tags.
 
 ## Continuous integration
 
