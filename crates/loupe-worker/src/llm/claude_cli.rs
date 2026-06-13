@@ -413,19 +413,27 @@ mod tests {
 	}
 
 	#[cfg(unix)]
-	fn write_fake_cli(bin_path: &Path, pid_path: &Path, survived_path: &Path) {
+	fn write_fake_cli(bin_path: &Path, pid_path: &Path) {
 		use std::os::unix::fs::PermissionsExt;
 
 		std::fs::write(
 			bin_path,
-			format!(
-				"#!/bin/sh\necho $$ > {}\nsleep 2\necho survived > {}\nsleep 30\n",
-				sh_single_quote(pid_path),
-				sh_single_quote(survived_path),
-			),
+			format!("#!/bin/sh\necho $$ > {}\nexec sleep 30\n", sh_single_quote(pid_path)),
 		)
 		.unwrap();
 		std::fs::set_permissions(bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	#[cfg(unix)]
+	async fn wait_for_pid_file(pid_path: &Path, deadline: Duration) -> bool {
+		let started = std::time::Instant::now();
+		while started.elapsed() < deadline {
+			if pid_path.exists() {
+				return true;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		false
 	}
 
 	#[cfg(unix)]
@@ -525,25 +533,27 @@ mod tests {
 		let scratch = tempfile::tempdir().unwrap();
 		let bin_path = scratch.path().join("fake-claude");
 		let pid_path = scratch.path().join("pid");
-		let survived_path = scratch.path().join("survived");
-		write_fake_cli(&bin_path, &pid_path, &survived_path);
+		write_fake_cli(&bin_path, &pid_path);
 
 		let backend = ClaudeCliBackend::with_bin(bin_path.to_string_lossy())
 			.with_sandbox_disabled_for_tests();
 		let req = LlmRequest {
 			prompt: "irrelevant".into(),
 			workdir: workdir.path().to_path_buf(),
-			timeout: Duration::from_millis(500),
+			timeout: Duration::from_secs(2),
 			cancel: CancellationToken::new(),
 			repo_id: None,
 			job_id: None,
 			finding_id: None,
 		};
 
-		let err = backend.run(req).await.expect_err("must time out");
+		let run = tokio::spawn(async move { backend.run(req).await });
+		assert!(
+			wait_for_pid_file(&pid_path, Duration::from_secs(1)).await,
+			"fake CLI did not write pid before backend timeout"
+		);
+		let err = run.await.unwrap().expect_err("must time out");
 		assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
-
-		tokio::time::sleep(Duration::from_millis(2500)).await;
 
 		let pid = std::fs::read_to_string(&pid_path).expect("fake CLI wrote pid");
 		let pid = pid.trim();
@@ -551,10 +561,6 @@ mod tests {
 			kill_pid(pid);
 			panic!("subprocess pid {pid} survived past run() timeout");
 		}
-		assert!(
-			!survived_path.exists(),
-			"fake CLI continued executing after run() returned a timeout",
-		);
 	}
 
 	#[test]
