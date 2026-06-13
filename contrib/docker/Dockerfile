@@ -47,14 +47,16 @@ ARG CLAUDE_CODE_VERSION=latest
 ARG CODEX_VERSION=latest
 ARG INSTALL_CLAUDE=1
 ARG INSTALL_CODEX=1
+ARG INSTALL_KIMI=0
 ENV NPM_CONFIG_AUDIT=false \
 	NPM_CONFIG_FUND=false \
 	NPM_CONFIG_UPDATE_NOTIFIER=false
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends bubblewrap ca-certificates git tini \
+	&& apt-get install -y --no-install-recommends bubblewrap ca-certificates curl git tini \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; fi \
 	&& if [ "$INSTALL_CODEX" = "1" ]; then npm install -g "@openai/codex@${CODEX_VERSION}"; fi \
+	&& if [ "$INSTALL_KIMI" = "1" ]; then curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash && install -m 0755 /root/.kimi-code/bin/kimi /usr/local/bin/kimi; fi \
 	&& useradd --uid 10002 --user-group --home-dir /var/lib/loupe-worker --create-home --shell /usr/sbin/nologin loupe-worker
 COPY --from=app-builder /src/target/release/loupe-worker /usr/local/bin/loupe-worker
 COPY --from=bkb-mcp-builder /usr/local/cargo/bin/bkb-mcp /usr/local/bin/bkb-mcp

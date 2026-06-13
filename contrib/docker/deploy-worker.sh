@@ -66,13 +66,24 @@ codex_api_key_set() {
 	secret_set CODEX_API_KEY || secret_set OPENAI_API_KEY
 }
 
+kimi_api_key_set() {
+	secret_set KIMI_MODEL_API_KEY
+}
+
 emit_secret_env() {
 	for name in \
 		LOUPE_WORKER_CA_CERT_PEM_B64 \
 		LOUPE_WORKER_CERT_PEM_B64 \
 		LOUPE_WORKER_KEY_PEM_B64 \
 		ANTHROPIC_API_KEY \
-		OPENAI_API_KEY
+		OPENAI_API_KEY \
+		KIMI_MODEL_API_KEY \
+		KIMI_MODEL_PROVIDER_TYPE \
+		KIMI_MODEL_BASE_URL \
+		KIMI_MODEL_MAX_CONTEXT_SIZE \
+		KIMI_MODEL_CAPABILITIES \
+		KIMI_MODEL_THINKING_MODE \
+		KIMI_MODEL_ADAPTIVE_THINKING
 	do
 		if secret_set "$name"; then
 			emit_secret_env_var "$name"
@@ -163,6 +174,10 @@ build_worker_config_file() {
 		printf 'model = %s\n' "$(toml_string "${LOUPE_CODEX_MODEL:-gpt-5.5}")"
 		printf 'effort = %s\n\n' "$(toml_string "${LOUPE_CODEX_EFFORT:-xhigh}")"
 
+		printf '[agents.kimi]\n'
+		printf 'model = %s\n' "$(toml_string "${LOUPE_KIMI_MODEL:-kimi-for-coding}")"
+		printf 'effort = %s\n\n' "$(toml_string "${LOUPE_KIMI_EFFORT:-xhigh}")"
+
 		printf '[scanner_defaults]\n'
 		printf 'max_concurrent_files = %s\n' "${LOUPE_MAX_CONCURRENT_FILES:-8}"
 		printf 'max_file_bytes = %s\n' "${LOUPE_MAX_FILE_BYTES:-2097152}"
@@ -214,8 +229,8 @@ fi
 if [ -n "$LOCAL_CODEX_AUTH_JSON" ] && codex_api_key_set; then
 	echo "warning: CODEX_AUTH_JSON_PATH and an API key are both set; codex may prefer CODEX_API_KEY" >&2
 fi
-if ! secret_set ANTHROPIC_API_KEY && ! codex_api_key_set && [ -z "$LOCAL_CODEX_AUTH_JSON" ]; then
-	echo "error: set ANTHROPIC_API_KEY, CODEX_API_KEY, OPENAI_API_KEY, or CODEX_AUTH_JSON_PATH for the worker" >&2
+if ! secret_set ANTHROPIC_API_KEY && ! codex_api_key_set && ! kimi_api_key_set && [ -z "$LOCAL_CODEX_AUTH_JSON" ]; then
+	echo "error: set ANTHROPIC_API_KEY, CODEX_API_KEY, OPENAI_API_KEY, KIMI_MODEL_API_KEY, or CODEX_AUTH_JSON_PATH for the worker" >&2
 	exit 2
 fi
 

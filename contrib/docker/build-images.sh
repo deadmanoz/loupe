@@ -19,10 +19,14 @@ SERVER_IMAGE="${LOUPE_SERVER_IMAGE:-localhost/loupe-server:$TAG}"
 WORKER_IMAGE="${LOUPE_WORKER_IMAGE:-localhost/loupe-worker:$TAG}"
 DOCKERFILE="${LOUPE_DOCKERFILE:-$ROOT/contrib/docker/Dockerfile}"
 RUST_VERSION="${LOUPE_RUST_VERSION:-}"
+INSTALL_KIMI="${LOUPE_INSTALL_KIMI:-}"
 
 build_args=()
 if [ -n "$RUST_VERSION" ]; then
 	build_args+=(--build-arg "RUST_VERSION=$RUST_VERSION")
+fi
+if [ -n "$INSTALL_KIMI" ]; then
+	build_args+=(--build-arg "INSTALL_KIMI=$INSTALL_KIMI")
 fi
 
 "$ENGINE" build "${build_args[@]}" -f "$DOCKERFILE" --target loupe-server -t "$SERVER_IMAGE" "$ROOT" >&2

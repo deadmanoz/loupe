@@ -135,6 +135,8 @@ set +a
 export ANTHROPIC_API_KEY=...
 # Optional, enables Codex verifier:
 export CODEX_API_KEY=...
+# Optional, enables Kimi verifier when the image includes kimi:
+export KIMI_MODEL_API_KEY=...
 export LOUPE_SERVER_URL=https://loupe.example.com:8443
 
 LOUPE_WORKER_SSH=deploy@worker \
@@ -146,11 +148,18 @@ The worker deploy writes `/etc/loupe-container/worker.secrets.env` with mode
 `0600`, owned by the container UID `10002`. It contains the worker certificate
 bundle and whichever LLM API keys are set. It also writes
 `/etc/loupe-container/worker.config.toml` for non-secret worker settings
-(cache, logging, scanner defaults, BKB API URL, and Claude/Codex
+(cache, logging, scanner defaults, BKB API URL, and Claude/Codex/Kimi
 model/effort), mounts it read-only into the container, and sets
 `LOUPE_WORKER_CONFIG`. For Codex, prefer `CODEX_API_KEY`; for compatibility
 the deploy script also writes `CODEX_API_KEY` from `OPENAI_API_KEY` when
 `CODEX_API_KEY` is absent.
+
+Kimi Code CLI is not installed into the worker image by default. Build with
+`LOUPE_INSTALL_KIMI=1 contrib/docker/build-images.sh` (or pass
+`--build-arg INSTALL_KIMI=1` manually) only after verifying the resulting image
+on the target worker platform. Kimi verifier auth uses `KIMI_MODEL_API_KEY`;
+Loupe sets `KIMI_MODEL_NAME` from `[agents.kimi].model` and
+`KIMI_MODEL_THINKING_EFFORT` from `[agents.kimi].effort` for each invocation.
 
 As a temporary alternative to `CODEX_API_KEY`, a worker can use Codex login
 state from an explicit local `auth.json` path:
