@@ -215,6 +215,8 @@ fn add_rust_package_roots(package: &Path, roots: &mut DiscoveryRoots) {
 	let src = package.join("src");
 	if src.is_dir() {
 		roots.roots.push(src);
+	} else {
+		roots.roots.push(package.to_path_buf());
 	}
 	let build_rs = package.join("build.rs");
 	if build_rs.is_file() {
@@ -365,10 +367,16 @@ fn add_existing_dirs(base: &Path, names: &[&str], out: &mut Vec<PathBuf>) {
 fn collect_from_root(root: &Path, cfg: &ScannerConfig, out: &mut Vec<PathBuf>) {
 	walkdir::WalkDir::new(root)
 		.into_iter()
-		.filter_entry(|entry| !is_excluded_dir(entry.path(), cfg))
+		.filter_entry(|entry| {
+			!is_excluded_dir(entry.path(), cfg) && !is_nested_cargo_package_dir(root, entry)
+		})
 		.filter_map(Result::ok)
 		.filter(|entry| entry.file_type().is_file())
 		.for_each(|entry| collect_file(entry.path(), cfg, out));
+}
+
+fn is_nested_cargo_package_dir(root: &Path, entry: &walkdir::DirEntry) -> bool {
+	entry.file_type().is_dir() && entry.path() != root && entry.path().join("Cargo.toml").is_file()
 }
 
 fn collect_file(path: &Path, cfg: &ScannerConfig, out: &mut Vec<PathBuf>) {
@@ -476,6 +484,22 @@ mod tests {
 		)
 		.unwrap();
 		std::fs::create_dir_all(root.join("src")).unwrap();
+		for (path, body) in files {
+			let p = root.join(path);
+			if let Some(parent) = p.parent() {
+				std::fs::create_dir_all(parent).unwrap();
+			}
+			std::fs::write(p, body).unwrap();
+		}
+	}
+
+	fn write_flat_crate(root: &Path, files: &[(&str, &str)]) {
+		std::fs::create_dir_all(root).unwrap();
+		std::fs::write(
+			root.join("Cargo.toml"),
+			"[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\n",
+		)
+		.unwrap();
 		for (path, body) in files {
 			let p = root.join(path);
 			if let Some(parent) = p.parent() {
@@ -614,6 +638,49 @@ mod tests {
 		] {
 			assert!(names.iter().any(|n| n == expected), "missing {expected} in {names:?}");
 		}
+	}
+
+	#[test]
+	fn flat_rust_package_sources_are_discovered_without_src_dir() {
+		let tmp = tempfile::tempdir().unwrap();
+		write_flat_crate(
+			tmp.path(),
+			&[
+				("build.rs", "// build\n"),
+				("lib.rs", "// lib\n"),
+				("messages.rs", "// messages\n"),
+				("validator/db.rs", "// validator\n"),
+				("tests/helper.rs", "// excluded test helper\n"),
+			],
+		);
+
+		let names = rel_names(tmp.path(), walk_source_files(tmp.path(), &ScannerConfig::default()));
+
+		for expected in ["build.rs", "lib.rs", "messages.rs", "validator/db.rs"] {
+			assert!(names.iter().any(|n| n == expected), "missing {expected} in {names:?}");
+		}
+		assert!(names.iter().all(|n| n != "tests/helper.rs"), "names: {names:?}");
+	}
+
+	#[test]
+	fn package_root_walk_prunes_nested_cargo_packages() {
+		let tmp = tempfile::tempdir().unwrap();
+		write_flat_crate(
+			tmp.path(),
+			&[("lib.rs", "// parent\n"), ("nested/src/lib.rs", "// nested\n")],
+		);
+		std::fs::write(
+			tmp.path().join("nested/Cargo.toml"),
+			"[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+
+		let mut files = Vec::new();
+		collect_from_root(tmp.path(), &ScannerConfig::default(), &mut files);
+		let names = rel_names(tmp.path(), files);
+
+		assert!(names.iter().any(|n| n == "lib.rs"), "names: {names:?}");
+		assert!(names.iter().all(|n| !n.starts_with("nested/")), "names: {names:?}");
 	}
 
 	#[test]
