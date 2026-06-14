@@ -268,7 +268,7 @@ impl SandboxBuilder {
 	}
 }
 
-fn sandbox_disabled() -> bool {
+pub(crate) fn sandbox_disabled() -> bool {
 	std::env::var_os(DISABLE_SANDBOX_ENV).is_some_and(|v| {
 		let value = v.to_string_lossy();
 		if value.is_empty() {

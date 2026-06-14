@@ -71,11 +71,30 @@ pub enum McpTlsSource {
 	Env,
 }
 
+/// Resolve the MCP child command paths for the caller's filesystem
+/// view. Inside bwrap the binaries are mounted at stable `/loupe/...`
+/// paths. With `LOUPE_DISABLE_SANDBOX`, there is no mount namespace,
+/// so the agent must spawn the real host paths from [`McpContext`].
+pub fn mcp_command_paths(ctx: &McpContext, disable_sandbox: bool) -> (String, Option<String>) {
+	if disable_sandbox {
+		(
+			ctx.worker_binary.to_string_lossy().into_owned(),
+			ctx.bkb_mcp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+		)
+	} else {
+		(
+			SANDBOX_LOUPE_BIN.to_owned(),
+			ctx.bkb_mcp_path.as_ref().map(|_| SANDBOX_BKB_MCP_BIN.to_owned()),
+		)
+	}
+}
+
 /// Build the args list that gets appended to `loupe-worker
-/// mcp-serve` for one MCP-attached agent invocation. Cert + binary
-/// paths come from the sandbox fixed paths above; per-call data
-/// (`repo_id`, `job_id`, `finding_id`, `sandbox_workdir`) is wired
-/// by the caller.
+/// mcp-serve` for one MCP-attached agent invocation. In sandboxed
+/// mode, cert paths use the fixed bind mounts above; in disabled
+/// sandbox mode, they use the real host paths from [`McpContext`].
+/// Per-call data (`repo_id`, `job_id`, `finding_id`,
+/// `sandbox_workdir`) is wired by the caller.
 ///
 /// `job_id` is optional — the MCP server hides `submit_finding` when
 /// it isn't supplied (e.g. a future read-only diagnostic flow).
@@ -86,7 +105,7 @@ pub enum McpTlsSource {
 /// it (a JSON file vs. `-c` overrides) differs.
 pub fn mcp_serve_args(
 	ctx: &McpContext, repo_id: i64, job_id: Option<i64>, finding_id: Option<i64>,
-	sandbox_workdir: &str,
+	sandbox_workdir: &str, disable_sandbox: bool,
 ) -> Vec<String> {
 	let mut args: Vec<String> = vec![
 		"mcp-serve".into(),
@@ -97,18 +116,21 @@ pub fn mcp_serve_args(
 		"--workdir".into(),
 		sandbox_workdir.to_owned(),
 	];
-	if matches!(ctx.tls, McpTlsSource::Paths { .. }) {
-		args.splice(
-			3..3,
-			[
-				"--ca-cert".into(),
-				SANDBOX_CA_CERT.into(),
-				"--cert".into(),
-				SANDBOX_CLIENT_CERT.into(),
-				"--key".into(),
-				SANDBOX_CLIENT_KEY.into(),
-			],
-		);
+	if let McpTlsSource::Paths { ca_cert_path, client_cert_path, client_key_path } = &ctx.tls {
+		let (ca, cert, key) = if disable_sandbox {
+			(
+				ca_cert_path.to_string_lossy().into_owned(),
+				client_cert_path.to_string_lossy().into_owned(),
+				client_key_path.to_string_lossy().into_owned(),
+			)
+		} else {
+			(
+				SANDBOX_CA_CERT.to_owned(),
+				SANDBOX_CLIENT_CERT.to_owned(),
+				SANDBOX_CLIENT_KEY.to_owned(),
+			)
+		};
+		args.splice(3..3, ["--ca-cert".into(), ca, "--cert".into(), cert, "--key".into(), key]);
 	}
 	if let Some(j) = job_id {
 		args.push("--job-id".into());
@@ -147,4 +169,59 @@ pub fn bind_mcp_into_sandbox(sandbox: SandboxBuilder, ctx: &McpContext) -> Sandb
 		sb = sb.bind_ro(bkb_path.clone(), SANDBOX_BKB_MCP_BIN);
 	}
 	sb
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn mcp_context() -> McpContext {
+		McpContext {
+			worker_binary: "/host/bin/loupe-worker".into(),
+			server_url: "https://loupe-server:8443".into(),
+			tls: McpTlsSource::Paths {
+				ca_cert_path: "/host/certs/ca.pem".into(),
+				client_cert_path: "/host/certs/worker.pem".into(),
+				client_key_path: "/host/certs/worker.key".into(),
+			},
+			bkb_mcp_path: Some("/host/bin/bkb-mcp".into()),
+			bkb_api_url: DEFAULT_BKB_API_URL.into(),
+		}
+	}
+
+	#[test]
+	fn mcp_command_paths_use_sandbox_mounts_when_enabled() {
+		let (worker, bkb) = mcp_command_paths(&mcp_context(), false);
+
+		assert_eq!(worker, SANDBOX_LOUPE_BIN);
+		assert_eq!(bkb.as_deref(), Some(SANDBOX_BKB_MCP_BIN));
+	}
+
+	#[test]
+	fn mcp_command_paths_use_host_paths_when_sandbox_disabled() {
+		let (worker, bkb) = mcp_command_paths(&mcp_context(), true);
+
+		assert_eq!(worker, "/host/bin/loupe-worker");
+		assert_eq!(bkb.as_deref(), Some("/host/bin/bkb-mcp"));
+	}
+
+	#[test]
+	fn mcp_serve_args_use_sandbox_tls_paths_when_enabled() {
+		let args = mcp_serve_args(&mcp_context(), 7, Some(9), Some(11), "/workdir", false);
+
+		assert!(args.windows(2).any(|w| w == ["--ca-cert", SANDBOX_CA_CERT]));
+		assert!(args.windows(2).any(|w| w == ["--cert", SANDBOX_CLIENT_CERT]));
+		assert!(args.windows(2).any(|w| w == ["--key", SANDBOX_CLIENT_KEY]));
+		assert!(args.windows(2).any(|w| w == ["--workdir", "/workdir"]));
+	}
+
+	#[test]
+	fn mcp_serve_args_use_host_tls_paths_when_sandbox_disabled() {
+		let args = mcp_serve_args(&mcp_context(), 7, Some(9), Some(11), "/tmp/repo", true);
+
+		assert!(args.windows(2).any(|w| w == ["--ca-cert", "/host/certs/ca.pem"]));
+		assert!(args.windows(2).any(|w| w == ["--cert", "/host/certs/worker.pem"]));
+		assert!(args.windows(2).any(|w| w == ["--key", "/host/certs/worker.key"]));
+		assert!(args.windows(2).any(|w| w == ["--workdir", "/tmp/repo"]));
+	}
 }
