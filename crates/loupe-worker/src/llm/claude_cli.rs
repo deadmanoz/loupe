@@ -26,9 +26,7 @@ use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
-use super::mcp::{
-	bind_mcp_into_sandbox, mcp_serve_args, McpContext, SANDBOX_BKB_MCP_BIN, SANDBOX_LOUPE_BIN,
-};
+use super::mcp::{bind_mcp_into_sandbox, mcp_command_paths, mcp_serve_args, McpContext};
 use super::{summarize_cli_stream_for_error, CliModelConfig, LlmBackend, LlmRequest, LlmResponse};
 use crate::sandbox::SandboxBuilder;
 
@@ -56,23 +54,21 @@ struct McpScratch {
 
 fn prepare_mcp_scratch(
 	ctx: &McpContext, repo_id: i64, job_id: Option<i64>, finding_id: Option<i64>,
-	sandbox_workdir: &str,
+	sandbox_workdir: &str, disable_sandbox: bool,
 ) -> Result<McpScratch> {
 	let dir = tempfile::Builder::new()
 		.prefix("loupe-mcp-")
 		.tempdir()
 		.context("creating MCP scratch tempdir")?;
 	let config_path = dir.path().join("mcp-config.json");
-	let args = mcp_serve_args(ctx, repo_id, job_id, finding_id, sandbox_workdir);
+	let args = mcp_serve_args(ctx, repo_id, job_id, finding_id, sandbox_workdir, disable_sandbox);
+	let (loupe_cmd, bkb_cmd) = mcp_command_paths(ctx, disable_sandbox);
 	let mut servers = serde_json::Map::new();
 	servers.insert(
 		"loupe".to_string(),
 		serde_json::json!({
 			"type": "stdio",
-			// Inside the sandbox the worker binary is mounted at
-			// SANDBOX_LOUPE_BIN, the cert files under /loupe/...
-			// — see the bind_ro calls above.
-			"command": SANDBOX_LOUPE_BIN,
+			"command": loupe_cmd,
 			"args": args,
 			// The MCP child inherits the bwrap'd env, which has
 			// HOME=/home/scanner + the forwarded ANTHROPIC_API_KEY
@@ -88,12 +84,12 @@ fn prepare_mcp_scratch(
 	// by setting `BKB_API_URL` in the per-MCP
 	// `env` block — that's MCP-server-scoped, doesn't leak into
 	// claude or other potential sibling MCP children.
-	if ctx.bkb_mcp_path.is_some() {
+	if let Some(bkb_cmd) = bkb_cmd {
 		servers.insert(
 			"bkb".to_string(),
 			serde_json::json!({
 				"type": "stdio",
-				"command": SANDBOX_BKB_MCP_BIN,
+				"command": bkb_cmd,
 				"args": [],
 				"env": { "BKB_API_URL": ctx.bkb_api_url.as_str() }
 			}),
@@ -197,6 +193,10 @@ impl LlmBackend for ClaudeCliBackend {
 		};
 		#[cfg(not(test))]
 		let sandbox_builder = SandboxBuilder::new(&req.workdir);
+		#[cfg(test)]
+		let disable_sandbox = self.disable_sandbox || crate::sandbox::sandbox_disabled();
+		#[cfg(not(test))]
+		let disable_sandbox = crate::sandbox::sandbox_disabled();
 
 		let mut sandbox = sandbox_builder
 			.allow_network()
@@ -232,18 +232,24 @@ impl LlmBackend for ClaudeCliBackend {
 				// only `LOUPE_DISABLE_SANDBOX` mode the MCP child has
 				// the same filesystem view as the worker, so the host
 				// path works directly.
-				let sandbox_workdir = if std::env::var_os(crate::sandbox::DISABLE_SANDBOX_ENV)
-					.is_some_and(|v| !v.is_empty())
-				{
+				let sandbox_workdir = if disable_sandbox {
 					req.workdir.to_string_lossy().into_owned()
 				} else {
 					"/workdir".to_owned()
 				};
-				let scratch =
-					prepare_mcp_scratch(ctx, repo_id, req.job_id, req.finding_id, &sandbox_workdir)
-						.context("preparing MCP scratch directory")?;
-				sandbox = bind_mcp_into_sandbox(sandbox, ctx)
-					.bind_ro(scratch.config_path.clone(), SANDBOX_MCP_CONFIG);
+				let scratch = prepare_mcp_scratch(
+					ctx,
+					repo_id,
+					req.job_id,
+					req.finding_id,
+					&sandbox_workdir,
+					disable_sandbox,
+				)
+				.context("preparing MCP scratch directory")?;
+				if !disable_sandbox {
+					sandbox = bind_mcp_into_sandbox(sandbox, ctx)
+						.bind_ro(scratch.config_path.clone(), SANDBOX_MCP_CONFIG);
+				}
 				Some(scratch)
 			},
 			(Some(_), None) => {
@@ -260,8 +266,13 @@ impl LlmBackend for ClaudeCliBackend {
 		for arg in claude_invocation_args(&self.agent, &req.prompt) {
 			cmd.arg(arg);
 		}
-		if _mcp_scratch.is_some() {
-			cmd.arg("--mcp-config").arg(SANDBOX_MCP_CONFIG);
+		if let Some(scratch) = &_mcp_scratch {
+			let mcp_config = if disable_sandbox {
+				scratch.config_path.as_path()
+			} else {
+				std::path::Path::new(SANDBOX_MCP_CONFIG)
+			};
+			cmd.arg("--mcp-config").arg(mcp_config);
 		}
 		cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 		cmd.kill_on_drop(true);

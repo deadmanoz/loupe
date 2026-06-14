@@ -28,9 +28,7 @@ use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
-use super::mcp::{
-	bind_mcp_into_sandbox, mcp_serve_args, McpContext, SANDBOX_BKB_MCP_BIN, SANDBOX_LOUPE_BIN,
-};
+use super::mcp::{bind_mcp_into_sandbox, mcp_command_paths, mcp_serve_args, McpContext};
 use super::{
 	codex_api_key_env, codex_home_dir, summarize_cli_stream_for_error, CliModelConfig, LlmBackend,
 	LlmRequest, LlmResponse,
@@ -162,6 +160,10 @@ impl LlmBackend for CodexCliBackend {
 		};
 		#[cfg(not(test))]
 		let sandbox_builder = SandboxBuilder::new(&req.workdir);
+		#[cfg(test)]
+		let disable_sandbox = self.disable_sandbox || crate::sandbox::sandbox_disabled();
+		#[cfg(not(test))]
+		let disable_sandbox = crate::sandbox::sandbox_disabled();
 
 		let mut sandbox = sandbox_builder
 			.allow_network()
@@ -203,28 +205,31 @@ impl LlmBackend for CodexCliBackend {
 		// operator's `~/.codex/config.toml`.
 		let mcp_overrides: Vec<String> = match (&self.mcp, req.repo_id) {
 			(Some(ctx), Some(repo_id)) => {
-				let sandbox_workdir = if std::env::var_os(crate::sandbox::DISABLE_SANDBOX_ENV)
-					.is_some_and(|v| !v.is_empty())
-				{
+				let sandbox_workdir = if disable_sandbox {
 					req.workdir.to_string_lossy().into_owned()
 				} else {
 					"/workdir".to_owned()
 				};
-				sandbox = bind_mcp_into_sandbox(sandbox, ctx);
-				let args =
-					mcp_serve_args(ctx, repo_id, req.job_id, req.finding_id, &sandbox_workdir);
+				if !disable_sandbox {
+					sandbox = bind_mcp_into_sandbox(sandbox, ctx);
+				}
+				let args = mcp_serve_args(
+					ctx,
+					repo_id,
+					req.job_id,
+					req.finding_id,
+					&sandbox_workdir,
+					disable_sandbox,
+				);
+				let (loupe_cmd, bkb_cmd) = mcp_command_paths(ctx, disable_sandbox);
 				let mut overrides = Vec::new();
-				overrides.push(format!(
-					"mcp_servers.loupe.command={}",
-					toml_string_literal(SANDBOX_LOUPE_BIN)
-				));
+				overrides
+					.push(format!("mcp_servers.loupe.command={}", toml_string_literal(&loupe_cmd)));
 				overrides.push(format!("mcp_servers.loupe.args={}", toml_string_array(&args)));
 				overrides.push("mcp_servers.loupe.env={}".to_owned());
-				if ctx.bkb_mcp_path.is_some() {
-					overrides.push(format!(
-						"mcp_servers.bkb.command={}",
-						toml_string_literal(SANDBOX_BKB_MCP_BIN)
-					));
+				if let Some(bkb_cmd) = bkb_cmd {
+					overrides
+						.push(format!("mcp_servers.bkb.command={}", toml_string_literal(&bkb_cmd)));
 					overrides.push("mcp_servers.bkb.args=[]".to_owned());
 					overrides.push(format!(
 						"mcp_servers.bkb.env={{ BKB_API_URL = {} }}",
