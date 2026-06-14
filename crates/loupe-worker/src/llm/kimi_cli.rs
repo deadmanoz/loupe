@@ -19,9 +19,7 @@ use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
-use super::mcp::{
-	bind_mcp_into_sandbox, mcp_serve_args, McpContext, SANDBOX_BKB_MCP_BIN, SANDBOX_LOUPE_BIN,
-};
+use super::mcp::{bind_mcp_into_sandbox, mcp_command_paths, mcp_serve_args, McpContext};
 use super::{
 	env_value, home_path, summarize_cli_stream_for_error, CliModelConfig, LlmBackend, LlmRequest,
 	LlmResponse,
@@ -45,30 +43,31 @@ struct McpScratch {
 
 fn prepare_mcp_scratch(
 	ctx: &McpContext, repo_id: i64, job_id: Option<i64>, finding_id: Option<i64>,
-	sandbox_workdir: &str,
+	sandbox_workdir: &str, disable_sandbox: bool,
 ) -> Result<McpScratch> {
 	let dir = tempfile::Builder::new()
 		.prefix("loupe-kimi-mcp-")
 		.tempdir()
 		.context("creating Kimi MCP scratch tempdir")?;
 	let config_path = dir.path().join("mcp.json");
-	let args = mcp_serve_args(ctx, repo_id, job_id, finding_id, sandbox_workdir);
+	let args = mcp_serve_args(ctx, repo_id, job_id, finding_id, sandbox_workdir, disable_sandbox);
+	let (loupe_cmd, bkb_cmd) = mcp_command_paths(ctx, disable_sandbox);
 	let mut servers = serde_json::Map::new();
 	servers.insert(
 		"loupe".to_string(),
 		serde_json::json!({
 			"type": "stdio",
-			"command": SANDBOX_LOUPE_BIN,
+			"command": loupe_cmd,
 			"args": args,
 			"env": {}
 		}),
 	);
-	if ctx.bkb_mcp_path.is_some() {
+	if let Some(bkb_cmd) = bkb_cmd {
 		servers.insert(
 			"bkb".to_string(),
 			serde_json::json!({
 				"type": "stdio",
-				"command": SANDBOX_BKB_MCP_BIN,
+				"command": bkb_cmd,
 				"args": [],
 				"env": { "BKB_API_URL": ctx.bkb_api_url.as_str() }
 			}),
@@ -173,6 +172,10 @@ impl LlmBackend for KimiCliBackend {
 		};
 		#[cfg(not(test))]
 		let sandbox_builder = SandboxBuilder::new(&req.workdir);
+		#[cfg(test)]
+		let disable_sandbox = self.disable_sandbox || crate::sandbox::sandbox_disabled();
+		#[cfg(not(test))]
+		let disable_sandbox = crate::sandbox::sandbox_disabled();
 
 		let mut sandbox = sandbox_builder
 			.allow_network()
@@ -199,7 +202,8 @@ impl LlmBackend for KimiCliBackend {
 				.set_env("KIMI_MODEL_NAME", self.agent.model.clone())
 				.set_env("KIMI_MODEL_THINKING_EFFORT", self.agent.effort.clone());
 		}
-		if let Some(kimi_dir) = kimi_home_dir() {
+		let operator_kimi_dir = kimi_home_dir();
+		if let Some(kimi_dir) = &operator_kimi_dir {
 			sandbox = sandbox
 				.bind_ro(kimi_dir.join("config.toml"), format!("{SANDBOX_KIMI_HOME}/config.toml"))
 				.bind_ro(kimi_dir.join("credentials"), format!("{SANDBOX_KIMI_HOME}/credentials"));
@@ -207,18 +211,30 @@ impl LlmBackend for KimiCliBackend {
 
 		let _mcp_scratch = match (&self.mcp, req.repo_id) {
 			(Some(ctx), Some(repo_id)) => {
-				let sandbox_workdir = if std::env::var_os(crate::sandbox::DISABLE_SANDBOX_ENV)
-					.is_some_and(|v| !v.is_empty())
-				{
+				let sandbox_workdir = if disable_sandbox {
 					req.workdir.to_string_lossy().into_owned()
 				} else {
 					"/workdir".to_owned()
 				};
-				let scratch =
-					prepare_mcp_scratch(ctx, repo_id, req.job_id, req.finding_id, &sandbox_workdir)
-						.context("preparing Kimi MCP scratch directory")?;
-				sandbox = bind_mcp_into_sandbox(sandbox, ctx)
-					.bind_ro(scratch.config_path.clone(), SANDBOX_KIMI_MCP_CONFIG);
+				let scratch = prepare_mcp_scratch(
+					ctx,
+					repo_id,
+					req.job_id,
+					req.finding_id,
+					&sandbox_workdir,
+					disable_sandbox,
+				)
+				.context("preparing Kimi MCP scratch directory")?;
+				if disable_sandbox {
+					if let Some(kimi_dir) = &operator_kimi_dir {
+						copy_kimi_auth_into_scratch(kimi_dir, scratch.dir.path())
+							.context("copying Kimi auth into MCP scratch directory")?;
+					}
+					sandbox = sandbox.set_env("KIMI_CODE_HOME", scratch.dir.path().as_os_str());
+				} else {
+					sandbox = bind_mcp_into_sandbox(sandbox, ctx)
+						.bind_ro(scratch.config_path.clone(), SANDBOX_KIMI_MCP_CONFIG);
+				}
 				Some(scratch)
 			},
 			(Some(_), None) => {
@@ -313,6 +329,36 @@ impl LlmBackend for KimiCliBackend {
 		);
 		Ok(LlmResponse { text, backend_id: BACKEND_ID })
 	}
+}
+
+fn copy_kimi_auth_into_scratch(kimi_dir: &Path, scratch_home: &Path) -> Result<()> {
+	copy_file_if_exists(&kimi_dir.join("config.toml"), &scratch_home.join("config.toml"))?;
+	let credentials = kimi_dir.join("credentials");
+	let scratch_credentials = scratch_home.join("credentials");
+	if credentials.is_file() {
+		copy_file_if_exists(&credentials, &scratch_credentials)?;
+	} else if credentials.is_dir() {
+		std::fs::create_dir_all(&scratch_credentials).with_context(|| {
+			format!("creating Kimi credentials scratch dir {}", scratch_credentials.display())
+		})?;
+		for entry in std::fs::read_dir(&credentials)
+			.with_context(|| format!("reading Kimi credentials dir {}", credentials.display()))?
+		{
+			let entry = entry?;
+			if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+				copy_file_if_exists(&entry.path(), &scratch_credentials.join(entry.file_name()))?;
+			}
+		}
+	}
+	Ok(())
+}
+
+fn copy_file_if_exists(src: &Path, dst: &Path) -> Result<()> {
+	if src.is_file() {
+		std::fs::copy(src, dst)
+			.with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
+	}
+	Ok(())
 }
 
 fn kimi_invocation_args(
