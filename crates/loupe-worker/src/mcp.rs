@@ -44,7 +44,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use loupe_core::{Finding, Severity};
+use loupe_core::{Finding, Severity, Verdict, VerdictPatch};
 use loupe_proto::{FindingsBatch, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1074,12 +1074,10 @@ fn write_response<W: Write>(w: &mut W, resp: &Response) -> Result<()> {
 /// for non-Confirmed variants), and POST one `VerdictSubmission` to
 /// `/v1/jobs/{job_id}/verdict`.
 ///
-/// Errors propagate up through `run_stdio_server`'s return so the
-/// runner posts `complete(failed)` and the validating-deadline
-/// reaper later marks the verdict inconclusive. In particular: if
-/// the agent never called `submit_verdict`, that's a verifier
-/// failure — the agent didn't do its job — and we surface the
-/// failure rather than silently letting the verify slot stay open.
+/// If the agent never called `submit_verdict`, flush a terminal
+/// inconclusive verdict. That still records a verification row, so
+/// the verify job can complete instead of cycling through retries
+/// until the server rejects completion with 409.
 async fn flush_verify_session(session: &Arc<Session>) -> Result<()> {
 	let verify = session.verify.as_ref().expect("flush_verify_session: verify state required");
 	let job_id = session
@@ -1087,32 +1085,11 @@ async fn flush_verify_session(session: &Arc<Session>) -> Result<()> {
 		.context("flush_verify_session: verify mode requires --job-id (checked at startup)")?;
 
 	let inner = verify.inner.lock().await;
-	let verdict = inner.verdict.clone().context(
-		"verify session ended without `submit_verdict` being called. \
-		 The verifier agent didn't produce a verdict — treating as a \
-		 session failure so the runner reports the job failed and the \
-		 validating-deadline reaper picks up the slack.",
-	)?;
+	let verdict = inner.verdict.clone();
 	let patch = inner.patch.clone();
 	drop(inner);
 
-	// Merge: a buffered patch only attaches to a Confirmed verdict.
-	// `submit_patch` already enforces this (it refuses to buffer when
-	// the verdict isn't Confirmed), but the merge makes the invariant
-	// explicit at flush time too.
-	let final_verdict = match verdict {
-		loupe_core::Verdict::Confirmed { notes, patch: existing } => {
-			loupe_core::Verdict::Confirmed {
-				notes,
-				// If somehow both fields carry a patch (impossible by the
-				// tool plumbing), prefer the buffered one — the in-session
-				// `submit_patch` is the path the operator wired the audit
-				// columns through.
-				patch: patch.or(existing),
-			}
-		},
-		other => other,
-	};
+	let final_verdict = final_verify_verdict(verdict, patch);
 
 	tracing::info!(
 		finding_id = verify.finding_id,
@@ -1131,6 +1108,34 @@ async fn flush_verify_session(session: &Arc<Session>) -> Result<()> {
 		.await
 		.context("POSTing buffered verdict to /v1/jobs/:id/verdict")?;
 	Ok(())
+}
+
+fn final_verify_verdict(verdict: Option<Verdict>, patch: Option<VerdictPatch>) -> Verdict {
+	let Some(verdict) = verdict else {
+		return Verdict::Inconclusive {
+			reason: "verifier session ended without calling submit_verdict; recording an \
+				inconclusive result so the verify job can complete without retrying"
+				.into(),
+			terminal: true,
+		};
+	};
+
+	// Merge: a buffered patch only attaches to a Confirmed verdict.
+	// `submit_patch` already enforces this (it refuses to buffer when
+	// the verdict isn't Confirmed), but the merge makes the invariant
+	// explicit at flush time too.
+	match verdict {
+		Verdict::Confirmed { notes, patch: existing } => {
+			Verdict::Confirmed {
+				notes,
+				// If somehow both fields carry a patch, prefer the
+				// in-session `submit_patch` path because it ran through
+				// the MCP validation and audit columns.
+				patch: patch.or(existing),
+			}
+		},
+		other => other,
+	}
 }
 
 #[cfg(test)]
@@ -1215,14 +1220,16 @@ mod tests {
 	}
 
 	fn fake_session_for_verify(finding_id: i64) -> Arc<Session> {
-		// `submit_verdict` / `submit_patch` only buffer locally; they
-		// don't hit the network until `flush_verify_session` runs at
-		// session end. So a no-op ServerClient (default reqwest +
-		// any URL) is fine for the locking tests below.
 		let client = Arc::new(ServerClient::from_parts(
 			reqwest::Client::new(),
 			"http://invalid.example/".parse().unwrap(),
 		));
+		fake_session_for_verify_with_client(finding_id, client)
+	}
+
+	fn fake_session_for_verify_with_client(
+		finding_id: i64, client: Arc<ServerClient>,
+	) -> Arc<Session> {
 		Arc::new(Session {
 			client,
 			repo_id: 1,
@@ -1285,6 +1292,40 @@ mod tests {
 				notes: Some("not exploitable as reported".to_owned()),
 			},
 		);
+	}
+
+	#[tokio::test]
+	async fn flush_verify_session_posts_inconclusive_when_verdict_was_not_submitted() {
+		let (base, captured) = serve_verdict_recorder().await;
+		let client = Arc::new(ServerClient::from_parts(reqwest::Client::new(), base));
+		let session = fake_session_for_verify_with_client(7, client);
+
+		flush_verify_session(&session).await.expect("fallback verdict submitted");
+
+		let captured = captured.await.expect("HTTP recorder should receive verdict");
+		assert_eq!(captured.path, "/v1/jobs/42/verdict");
+		let submitted: VerdictSubmission =
+			serde_json::from_value(captured.body).expect("verdict submission JSON");
+		assert_eq!(submitted.protocol_version, loupe_proto::PROTOCOL_VERSION);
+		assert_eq!(
+			submitted.verdict,
+			Verdict::Inconclusive {
+				reason: "verifier session ended without calling submit_verdict; recording an \
+					inconclusive result so the verify job can complete without retrying"
+					.into(),
+				terminal: true,
+			},
+		);
+	}
+
+	#[test]
+	fn final_verify_verdict_preserves_submitted_verdicts() {
+		let verdict = final_verify_verdict(
+			Some(Verdict::Dismissed { notes: Some("not reachable".into()) }),
+			None,
+		);
+
+		assert_eq!(verdict, Verdict::Dismissed { notes: Some("not reachable".into()) });
 	}
 
 	async fn serve_verdict_recorder() -> (reqwest::Url, oneshot::Receiver<CapturedHttpRequest>) {
