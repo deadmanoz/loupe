@@ -291,6 +291,7 @@ impl Runner {
 				};
 
 				let mut all = Vec::new();
+				let mut scanner_errors = Vec::new();
 				for s in &self.scanners {
 					tracing::info!(job_id = env.job_id, scanner = s.id(), "running scanner");
 					match s.scan(&ctx).await {
@@ -313,13 +314,20 @@ impl Runner {
 							);
 							all.append(&mut findings);
 						},
-						Err(e) => tracing::warn!(scanner = s.id(), error = %e, "scanner failed"),
+						Err(e) => {
+							let error = e.to_string();
+							tracing::warn!(scanner = s.id(), error = %error, "scanner failed");
+							scanner_errors.push(format!("{}: {error}", s.id()));
+						},
 					}
 				}
 				if !all.is_empty() {
 					let batch =
 						FindingsBatch { protocol_version: PROTOCOL_VERSION, findings: all.clone() };
 					self.client.submit_findings(env.job_id, &batch).await?;
+				}
+				if !scanner_errors.is_empty() {
+					anyhow::bail!("one or more scanners failed: {}", scanner_errors.join("; "));
 				}
 				Ok((Some(head_sha), all.len()))
 			},
@@ -444,6 +452,8 @@ mod tests {
 		caps: &'static [&'static str],
 	}
 
+	struct FailingScanner;
+
 	#[async_trait::async_trait]
 	impl Scanner for StubScanner {
 		fn id(&self) -> &'static str {
@@ -454,6 +464,19 @@ mod tests {
 		}
 		async fn scan(&self, _: &ScanContext) -> Result<Vec<loupe_core::Finding>> {
 			Ok(vec![])
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl Scanner for FailingScanner {
+		fn id(&self) -> &'static str {
+			"failing"
+		}
+		fn capabilities(&self) -> &[&'static str] {
+			&["scan:failing"]
+		}
+		async fn scan(&self, _: &ScanContext) -> Result<Vec<loupe_core::Finding>> {
+			anyhow::bail!("backend unavailable")
 		}
 	}
 
@@ -542,5 +565,45 @@ mod tests {
 			std::fs::read_to_string(review_workdir.path().join("file.txt")).unwrap(),
 			"one\n"
 		);
+	}
+
+	#[tokio::test]
+	async fn scan_execute_fails_when_a_scanner_errors() {
+		let remote_tmp = tempfile::tempdir().unwrap();
+		init_git_repo(remote_tmp.path());
+		let head = commit_file(remote_tmp.path(), "one\n", "one");
+
+		let cache_tmp = tempfile::tempdir().unwrap();
+		let cache = Arc::new(RepoCache::new(cache_tmp.path().to_path_buf(), u64::MAX).unwrap());
+		let client = Arc::new(ServerClient::from_parts(
+			reqwest::Client::new(),
+			"http://invalid.example/".parse().unwrap(),
+		));
+		let runner = Runner::new(client, cache, vec![Arc::new(FailingScanner)]);
+		let env = LeaseEnvelope {
+			protocol_version: PROTOCOL_VERSION,
+			job_id: 42,
+			repo_id: 7,
+			repo: loupe_core::RepoSpec {
+				host: "github.com".into(),
+				owner: "acme".into(),
+				repo: "widget".into(),
+				clone_url: format!("file://{}", remote_tmp.path().display()),
+				branch: Some("main".into()),
+			},
+			head_branch: Some("main".into()),
+			lease_expires_at: 1_700_000_000,
+			scanner_config: serde_json::Value::Null,
+			github_pat: None,
+			payload: LeasePayload::Scan { since_sha: Some(head) },
+		};
+
+		let err = runner
+			.execute(env, CancellationToken::new())
+			.await
+			.expect_err("scanner errors must fail the scan");
+		let msg = err.to_string();
+		assert!(msg.contains("one or more scanners failed"), "msg: {msg}");
+		assert!(msg.contains("failing: backend unavailable"), "msg: {msg}");
 	}
 }
